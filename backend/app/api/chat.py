@@ -2596,11 +2596,29 @@ async def websocket_chat_endpoint(
                 await send_ws_message(websocket, "message", Message(role=MessageRole.SYSTEM, content=err).model_dump(mode="json"))
                 continue
 
-            # Re-resolve the LLM every turn (cheap: one indexed row read;
-            # clients are cached by key hash). Resolving once at connect
-            # meant a key saved in Settings — or a provider fallback
-            # cooldown — didn't take effect until the user reloaded.
+            chat_sess: ChatSession | None = None
             async with async_session_factory() as db:
+                # Authorize every supplied ID, including turns with cached history.
+                if session_id is not None:
+                    if isinstance(session_id, str) and session_id:
+                        session_result = await db.execute(
+                            select(ChatSession).where(
+                                ChatSession.id == session_id,
+                                ChatSession.user_id == user_id,
+                            )
+                        )
+                        chat_sess = session_result.scalar_one_or_none()
+                    if chat_sess is None:
+                        await send_ws_message(
+                            websocket, "error", {"message": "Session not found"}
+                        )
+                        continue
+                    session_id = chat_sess.id
+
+                # Re-resolve the LLM every turn (cheap: one indexed row read;
+                # clients are cached by key hash). Resolving once at connect
+                # meant a key saved in Settings — or a provider fallback
+                # cooldown — didn't take effect until the user reloaded.
                 try:
                     user_resolved_llm = await resolve_user_llm(db, user_id, user.tier)
                 except Exception as e:
@@ -2612,7 +2630,7 @@ async def websocket_chat_endpoint(
                     )
 
             # Create new session if needed
-            if not session_id:
+            if chat_sess is None:
                 # Get system_prompt_id from message payload (default to MASTER_DEFAULT)
                 requested_prompt_id = message_data.get("system_prompt_id", "MASTER_DEFAULT")
                 requested_project_id = message_data.get("project_id")
@@ -2657,7 +2675,7 @@ async def websocket_chat_endpoint(
                         )
 
             # Load conversation history and document context if not cached
-            if session_id not in conversation_histories:
+            elif session_id not in conversation_histories:
                 conversation_histories[session_id] = await load_session_history(session_id)
                 # Re-seed the address tracker from the replayed history so a
                 # reconnect doesn't orphan tools from the property under
@@ -2667,36 +2685,23 @@ async def websocket_chat_endpoint(
                 )
                 if seeded_addr and session_id not in current_addresses:
                     current_addresses[session_id] = seeded_addr
-                # Load document/project context and prompt info for analysis sessions
-                async with async_session_factory() as db:
-                    result = await db.execute(
-                        select(ChatSession).where(ChatSession.id == session_id)
-                    )
-                    chat_sess = result.scalar_one_or_none()
-                    if chat_sess:
-                        session_prompt_ids[session_id] = chat_sess.system_prompt_id
-                        session_analysis_types[session_id] = chat_sess.analysis_type
-                        if chat_sess.project_id:
-                            from app.services.project_context import build_project_context
-                            project_contexts[session_id] = await build_project_context(
-                                db, chat_sess.project_id
-                            )
-                            document_contexts[session_id] = None
-                        elif chat_sess.document_context:
-                            document_contexts[session_id] = chat_sess.document_context
-                            project_contexts[session_id] = None
-                            # Pre-set address from document context
-                            addr = chat_sess.document_context.get("property_address")
-                            if addr:
-                                current_addresses[session_id] = addr
-                        else:
-                            document_contexts[session_id] = None
-                            project_contexts[session_id] = None
-                    else:
-                        document_contexts[session_id] = None
-                        project_contexts[session_id] = None
-                        session_prompt_ids[session_id] = None
-                        session_analysis_types[session_id] = None
+                # Use the session row authorized for this turn for linked context.
+                session_prompt_ids[session_id] = chat_sess.system_prompt_id
+                session_analysis_types[session_id] = chat_sess.analysis_type
+                document_contexts[session_id] = None
+                project_contexts[session_id] = None
+                if chat_sess.project_id:
+                    from app.services.project_context import build_project_context
+
+                    async with async_session_factory() as db:
+                        project_contexts[session_id] = await build_project_context(
+                            db, chat_sess.project_id
+                        )
+                elif chat_sess.document_context:
+                    document_contexts[session_id] = chat_sess.document_context
+                    addr = chat_sess.document_context.get("property_address")
+                    if addr:
+                        current_addresses[session_id] = addr
 
             conversation_history = conversation_histories[session_id]
             current_address = current_addresses.get(session_id)
